@@ -1,0 +1,569 @@
+#!/usr/bin/env python3
+"""waterforce-openrgb-bridge – control a GIGABYTE AORUS WATERFORCE X from OpenRGB.
+
+Exposes the cooler as an OpenRGB SDK server (protocol version 3) on 127.0.0.1:6743.
+OpenRGB connects to it as a client (settings "Client" -> clients) and then shows two
+devices:
+  * "AORUS WATERFORCE X"            – pump-head LEDs: 14 effects, colour, speed, brightness
+  * "AORUS WATERFORCE X - display"  – 320x320 LCD: layout, data item, layout colours
+It also feeds the LCD live CPU data (temperature, clock, cores/threads), which GIGABYTE
+Control Center does on Windows. The last settings are saved and re-applied on start.
+
+The SDK wire format was taken from the OpenRGB 1.0 sources (NetworkClient.cpp,
+RGBController.cpp, RGBController_Network.cpp); OpenRGB clients negotiate down to
+protocol 3 automatically. Device packets: see docs/PROTOCOL.md.
+"""
+import argparse, glob, json, os, select, socket, struct, sys, threading, time
+import importlib.util
+from importlib.machinery import SourceFileLoader
+from types import SimpleNamespace
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+_loader = SourceFileLoader("waterforce_rgb", os.path.join(HERE, "waterforce-rgb"))
+wf = importlib.util.module_from_spec(importlib.util.spec_from_loader("waterforce_rgb", _loader))
+_loader.exec_module(wf)
+
+PROTOCOL = 3
+STATE_FILE = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")),
+                          "waterforce-rgb", "state.json")
+
+# OpenRGB constants (RGBControllerInterface.h)
+F_SPEED, F_BRIGHT, F_PER_LED, F_MODE_COLOR = 1 << 0, 1 << 4, 1 << 5, 1 << 6
+C_NONE, C_PER_LED, C_MODE = 0, 1, 2
+DEVICE_TYPE_COOLER, ZONE_TYPE_SINGLE = 3, 0
+
+# Packet IDs (NetworkProtocol.h)
+REQ_COUNT, REQ_DATA, REQ_PROTO = 0, 1, 40
+UPD_LEDS, UPD_ZONE_LEDS, UPD_SINGLE = 1050, 1051, 1052
+SET_CUSTOM, UPD_MODE, SAVE_MODE = 1100, 1101, 1102
+
+
+def log(*a):
+    print("[waterforce-bridge]", *a, file=sys.stderr, flush=True)
+
+
+# ---------------------------------------------------------------------------
+# helpers
+# ---------------------------------------------------------------------------
+HID_LOCK = threading.Lock()   # LEDs, display and live data share one hidraw device
+STATE_LOCK = threading.Lock()
+
+
+def send_packets(packets, gap=None):
+    dev = wf.find_hidraw()
+    if not dev:
+        raise RuntimeError("cooler not found")
+    with HID_LOCK:
+        fd = os.open(dev, os.O_WRONLY)
+        try:
+            for p in packets:
+                if os.write(fd, p) != len(p):
+                    raise RuntimeError("short write")
+                time.sleep(wf.GAP if gap is None else gap)
+        finally:
+            os.close(fd)
+
+
+def load_state():
+    try:
+        with open(STATE_FILE) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return None
+    except Exception as e:
+        log("saved state unusable, ignoring it:", e)
+        return None
+
+
+def update_state(changes):
+    """Update fields in the state file without dropping the others."""
+    with STATE_LOCK:
+        s = load_state() or {}
+        s.update(changes)
+        os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
+        with open(STATE_FILE + ".tmp", "w") as f:
+            json.dump(s, f, indent=1)
+        os.replace(STATE_FILE + ".tmp", STATE_FILE)
+
+
+def sstr(txt):
+    b = txt.encode() + b"\0"
+    return struct.pack("<H", len(b)) + b
+
+
+def mode_desc(name, value, flags=0, smin=0, smax=0, bmin=0, bmax=0, cmin=0, cmax=0,
+              speed=0, bright=0, cmode=C_NONE, cols=()):
+    """Mode description for protocol version 3 (RGBController::SetModeDescription)."""
+    return (sstr(name) + struct.pack("<iIIIIIIIIIII", value, flags, smin, smax, bmin, bmax,
+                                     cmin, cmax, speed, bright, 0, cmode)
+            + struct.pack("<H", len(cols)) + b"".join(struct.pack("<I", c) for c in cols))
+
+
+def single_zone(name):
+    """1 zone + 1 LED (protocol 3: no segments)."""
+    return (struct.pack("<H", 1) + sstr(name) + struct.pack("<iIIIH", ZONE_TYPE_SINGLE, 1, 1, 1, 0)
+            + struct.pack("<H", 1) + sstr(name) + struct.pack("<I", 0))
+
+
+def rgb_to_int(c):  # bytes RR GG BB -> OpenRGB 0x00BBGGRR
+    return c[0] | c[1] << 8 | c[2] << 16
+
+
+def int_to_rgb(v):
+    return bytes([v & 0xFF, (v >> 8) & 0xFF, (v >> 16) & 0xFF])
+
+
+# ---------------------------------------------------------------------------
+# LEDs
+# ---------------------------------------------------------------------------
+def led_modes():
+    """(OpenRGB name, waterforce-rgb mode, kind)"""
+    out = [("Static", "static", "led")]
+    kinds = {"colour": "one", "gradient": "one", "none": "none", "palette": "pal"}
+    for m, (_, kind, _, _) in wf.MODES.items():
+        if m != "static":
+            out.append((m.capitalize(), m, kinds[kind]))
+    out.append(("Off", "off", "off"))
+    return out
+
+
+LED_MODES = led_modes()
+
+
+class Leds:
+    def __init__(self, profile=None):
+        self.lock = threading.Lock()
+        self.cv = threading.Condition(self.lock)
+        self.dirty = False
+        self.active = 0
+        self.led = 0xFFFFFF
+        self.speed = {i: 10 for i in range(len(LED_MODES))}
+        self.bright = {i: 100 for i in range(len(LED_MODES))}
+        self.mcolors = {}
+        for i, (_, m, kind) in enumerate(LED_MODES):
+            if kind == "one":
+                self.mcolors[i] = [0xFFFFFF]
+            elif kind == "pal":
+                self.mcolors[i] = [rgb_to_int(c) for c in wf.palette(wf.DEFAULT_PALETTES[m])]
+        s = load_state()
+        if s and "mode" in s:
+            self.load(s)
+            self.dirty = True
+        elif profile:
+            try:
+                self.led = rgb_to_int(wf.profile_color(profile))
+                self.dirty = True
+                log(f"no saved state; using colour from OpenRGB profile '{profile}'")
+            except Exception as e:
+                log("profile not usable:", e)
+
+    def load(self, s):
+        names = [m for _, m, _ in LED_MODES]
+        try:
+            self.active = names.index(s["mode"])
+            self.led = int(s["led"])
+            for k, v in s.get("speed", {}).items():
+                if k in names: self.speed[names.index(k)] = int(v)
+            for k, v in s.get("brightness", {}).items():
+                if k in names: self.bright[names.index(k)] = int(v)
+            for k, v in s.get("colors", {}).items():
+                if k in names and v: self.mcolors[names.index(k)] = [int(x) for x in v]
+            log("LED state loaded:", s["mode"])
+        except Exception as e:
+            log("saved LED state unusable:", e)
+
+    def save(self):
+        names = [m for _, m, _ in LED_MODES]
+        update_state({"mode": names[self.active], "led": self.led,
+                      "speed": {names[i]: v for i, v in self.speed.items()},
+                      "brightness": {names[i]: v for i, v in self.bright.items()},
+                      "colors": {names[i]: v for i, v in self.mcolors.items()}})
+
+    def mark_dirty(self):
+        self.dirty = True
+        self.cv.notify()
+
+    def worker(self):
+        while True:
+            with self.lock:
+                while not self.dirty:
+                    self.cv.wait()
+            time.sleep(0.05)  # colour pickers send bursts of updates: coalesce them
+            with self.lock:
+                self.dirty = False
+                i = self.active
+                _, m, kind = LED_MODES[i]
+                args = SimpleNamespace(
+                    mode=m,
+                    brightness=max(0, min(100, self.bright[i])),
+                    speed=max(2, min(10, self.speed[i])),
+                    color=int_to_rgb(self.led if kind == "led" else (self.mcolors.get(i) or [self.led])[0]),
+                    colors=[int_to_rgb(c) for c in self.mcolors.get(i, [])][:8] or None)
+            try:
+                send_packets(wf.build(args))
+                with self.lock:
+                    self.save()
+            except Exception as e:
+                log("sending LED settings failed:", e)
+
+    def description(self):
+        out = struct.pack("<i", DEVICE_TYPE_COOLER) + sstr("AORUS WATERFORCE X") + sstr("Gigabyte")
+        out += sstr("AIO liquid cooler (via waterforce-openrgb-bridge)") + sstr("Castor3") + sstr("")
+        out += sstr(f"HID: {wf.find_hidraw() or '-'} (1044:7a4d)")
+        out += struct.pack("<Hi", len(LED_MODES), self.active)
+        for i, (name, m, kind) in enumerate(LED_MODES):
+            value = wf.MODES.get(m, (0,))[0]
+            if kind == "off":
+                out += mode_desc(name, value)
+                continue
+            flags, smin, smax = F_BRIGHT, 0, 0
+            if kind != "led":
+                flags |= F_SPEED
+                smin, smax = 2, 10
+            cmin = cmax = 0; cmode = C_NONE; cols = []
+            if kind == "led":
+                flags |= F_PER_LED; cmode = C_PER_LED
+            elif kind == "one":
+                flags |= F_MODE_COLOR; cmin = cmax = 1; cmode = C_MODE; cols = self.mcolors[i][:1]
+            elif kind == "pal":
+                flags |= F_MODE_COLOR; cmin, cmax = 1, 8; cmode = C_MODE; cols = self.mcolors[i][:8]
+            out += mode_desc(name, value, flags, smin, smax, 0, 100, cmin, cmax,
+                             self.speed[i], self.bright[i], cmode, cols)
+        out += single_zone("Pump")
+        out += struct.pack("<HI", 1, self.led)
+        return out
+
+    def handle(self, pid, data):
+        with self.lock:
+            if pid in (UPD_LEDS, UPD_ZONE_LEDS):
+                off = 4 + (4 if pid == UPD_ZONE_LEDS else 0)
+                n = struct.unpack_from("<H", data, off)[0]
+                if n:
+                    self.led = struct.unpack_from("<I", data, off + 2)[0]
+                    if LED_MODES[self.active][2] == "led":
+                        self.mark_dirty()
+            elif pid == UPD_SINGLE:
+                idx, col = struct.unpack_from("<iI", data, 0)
+                if idx == 0:
+                    self.led = col
+                    if LED_MODES[self.active][2] == "led":
+                        self.mark_dirty()
+            elif pid == SET_CUSTOM:
+                self.active = 0
+                self.mark_dirty()
+            elif pid in (UPD_MODE, SAVE_MODE):
+                idx = struct.unpack_from("<i", data, 4)[0]
+                if not 0 <= idx < len(LED_MODES):
+                    return
+                p = 8
+                p += 2 + struct.unpack_from("<H", data, p)[0]
+                f = struct.unpack_from("<iIIIIIIIIIII", data, p); p += 48
+                n = struct.unpack_from("<H", data, p)[0]; p += 2
+                cols = list(struct.unpack_from(f"<{n}I", data, p)) if n else []
+                self.active = idx
+                self.speed[idx], self.bright[idx] = f[8], f[9]
+                if cols and idx in self.mcolors:
+                    self.mcolors[idx] = cols
+                self.mark_dirty()
+
+
+# ---------------------------------------------------------------------------
+# LCD display (320x320)
+#   99 e7 MM                  layout
+#   99 e2 b2..b10 b11         data item shown (b2 CPU model, b3 CPU clock, b4 pump RPM, b5 fan RPM,
+#                             b6 CPU temp, b7 CPU threads, b8 liquid temp); b11 as GCC sends it
+#   99 b6                     apply (only seen with custom video)
+#   99 ea MM -> 99 ea MM c1 [c2]   read layout colours (seen in captures)
+#   99 e4 MM c1 [c2]          set layout colours – NOT in our captures; taken from aorus-lcd (MIT)
+#                             and verified on hardware by reading back with 99 ea
+# ---------------------------------------------------------------------------
+def e2(item=None, suffix=0x01):
+    b = [0] * 9
+    if item is not None:
+        b[item - 2] = 1
+    return wf.pkt(0xE2, *b, suffix)
+
+
+ITEMS = [("CPU model", 2), ("CPU clock", 3), ("Pump RPM", 4), ("Fan RPM", 5),
+         ("CPU temp", 6), ("CPU threads", 7), ("Liquid temp", 8)]
+LAYOUT_COLORS = {0x01: 1, 0x02: 2, 0x03: 2, 0x04: 2, 0x05: 2, 0x06: 1, 0x0A: 0}
+DEFAULT_COLORS = {0x01: ["ff00ff"], 0x02: ["ff00ff", "00ffff"], 0x03: ["ff00ff", "00ffff"],
+                  0x04: ["ff00ff", "00ffff"], 0x05: ["ff00ff", "00ffff"], 0x06: ["00ffff"]}
+
+
+def display_modes():
+    """(name, e7 code, e2 packet or None, b6 afterwards). e2 suffix as GCC sends it:
+    05 for Enthusiast 01 and Function, 01 for the other Enthusiast layouts."""
+    out = [("Enthusiast 01: none", 0x01, e2(None, 0x05), False)]
+    out += [(f"Enthusiast 01: {n}", 0x01, e2(i, 0x05), False) for n, i in ITEMS]
+    out += [("Enthusiast 02: none", 0x02, e2(None, 0x01), False)]
+    out += [(f"Enthusiast 02: {n}", 0x02, e2(i, 0x01), False) for n, i in ITEMS]
+    out += [(f"Enthusiast 03: {n}", 0x03, e2(i, 0x01), False) for n, i in ITEMS]
+    out += [(f"Enthusiast 04: {n}", 0x04, e2(i, 0x01), False) for n, i in ITEMS]
+    out += [("Enthusiast 05", 0x05, None, False)]
+    out += [(f"Function: {n}", 0x06, e2(i, 0x05), False) for n, i in ITEMS]
+    out += [("Custom video", 0x0A, None, True)]
+    return out
+
+
+DISPLAY_MODES = display_modes()
+DEFAULT_DISPLAY = "Enthusiast 03: CPU temp"  # GCC default for Enthusiast 03
+
+
+def read_layout_colors(code):
+    dev = wf.find_hidraw()
+    if not dev:
+        return None
+    with HID_LOCK:
+        fd = os.open(dev, os.O_RDWR | os.O_NONBLOCK)
+        try:
+            while select.select([fd], [], [], 0)[0]:
+                try:
+                    os.read(fd, 1024)
+                except BlockingIOError:
+                    break
+            os.write(fd, wf.pkt(0xEA, code))
+            end = time.time() + 1.0
+            while time.time() < end:
+                if select.select([fd], [], [], 0.1)[0]:
+                    r = os.read(fd, 1024)
+                    if len(r) >= 3 and r[0] == 0x99 and r[1] == 0xEA and r[2] == code:
+                        return [r[3 + 3 * k:6 + 3 * k].hex() for k in range(LAYOUT_COLORS[code])]
+        finally:
+            os.close(fd)
+    return None
+
+
+class Display:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.cv = threading.Condition(self.lock)
+        self.dirty_mode = False
+        self.dirty_colors = set()
+        names = [m[0] for m in DISPLAY_MODES]
+        self.active = names.index(DEFAULT_DISPLAY)
+        self.colors = {}
+        for code, n in LAYOUT_COLORS.items():
+            if n:
+                try:
+                    self.colors[code] = read_layout_colors(code) or DEFAULT_COLORS[code]
+                except Exception:
+                    self.colors[code] = DEFAULT_COLORS[code]
+        s = load_state()
+        if s and s.get("display") in names:
+            self.active = names.index(s["display"])
+            self.dirty_mode = True  # re-apply the previously chosen layout
+
+    def worker(self):
+        while True:
+            with self.lock:
+                while not (self.dirty_mode or self.dirty_colors):
+                    self.cv.wait()
+                do_mode, self.dirty_mode = self.dirty_mode, False
+                codes, self.dirty_colors = self.dirty_colors, set()
+                name, code, e2pkt, b6 = DISPLAY_MODES[self.active]
+                cols = {c: list(self.colors[c]) for c in codes}
+            try:
+                for c, cl in cols.items():
+                    send_packets([wf.pkt(0xE4, c, *b"".join(bytes.fromhex(x) for x in cl))])
+                    log(f"display colours {c:02x}:", " ".join(cl))
+                if do_mode or code in cols:
+                    send_packets([wf.pkt(0xE7, code)])
+                    time.sleep(0.2)  # GCC waits ~0.2 s between e7 and e2
+                    rest = ([e2pkt] if e2pkt else []) + ([wf.pkt(0xB6)] if b6 else [])
+                    if rest:
+                        send_packets(rest)
+                    update_state({"display": name})
+                    log("display:", name)
+            except Exception as e:
+                log("sending display settings failed:", e)
+
+    def description(self):
+        out = struct.pack("<i", DEVICE_TYPE_COOLER) + sstr("AORUS WATERFORCE X - display") + sstr("Gigabyte")
+        out += sstr("320x320 LCD: layout, data item and colours (via waterforce-openrgb-bridge)")
+        out += sstr("Castor3") + sstr("") + sstr(f"HID: {wf.find_hidraw() or '-'} (1044:7a4d) LCD")
+        out += struct.pack("<Hi", len(DISPLAY_MODES), self.active)
+        for name, code, _, _ in DISPLAY_MODES:
+            n = LAYOUT_COLORS[code]
+            if n:
+                cols = [rgb_to_int(bytes.fromhex(c)) for c in self.colors[code]]
+                out += mode_desc(name, code, flags=F_MODE_COLOR, cmin=n, cmax=n, cmode=C_MODE, cols=cols)
+            else:
+                out += mode_desc(name, code)
+        out += single_zone("Display")
+        out += struct.pack("<HI", 1, 0)
+        return out
+
+    def handle(self, pid, data):
+        if pid not in (UPD_MODE, SAVE_MODE):
+            return
+        idx = struct.unpack_from("<i", data, 4)[0]
+        if not 0 <= idx < len(DISPLAY_MODES):
+            return
+        p = 8
+        p += 2 + struct.unpack_from("<H", data, p)[0]
+        p += 48
+        n = struct.unpack_from("<H", data, p)[0]; p += 2
+        cols = [int_to_rgb(c).hex() for c in struct.unpack_from(f"<{n}I", data, p)] if n else []
+        code = DISPLAY_MODES[idx][1]
+        with self.lock:
+            if idx != self.active:
+                self.active = idx
+                self.dirty_mode = True
+            want = LAYOUT_COLORS[code]
+            if want and len(cols) == want and cols != self.colors.get(code):
+                self.colors[code] = cols
+                self.dirty_colors.add(code)
+            if not (self.dirty_mode or self.dirty_colors):
+                self.dirty_mode = True  # same choice applied again: just resend it
+            self.cv.notify()
+
+
+class LiveData:
+    """Feeds the LCD with CPU data like GCC does on Windows (99 e0, every ~1.66 s).
+    Byte 2 = 01, 3 = CPU temp, 4 = threads, 5 = GHz, 6 = tenths of GHz, 7 = cores (all verified).
+    Bytes 8, 10, 11 are not identified yet; we send average core temp, CPU load and GPU temp,
+    which fall in the same ranges as GCC's values."""
+    INTERVAL = 1.66
+
+    def __init__(self):
+        self.prev = None
+        self.cores = len({open(p).read().strip()
+                          for p in glob.glob("/sys/devices/system/cpu/cpu*/topology/core_cpus_list")})
+        self.threads = os.cpu_count() or 0
+        self.cputemp = self.hwmon("coretemp") or self.hwmon("k10temp")
+        self.gpu = self.hwmon("amdgpu") or self.hwmon("nouveau")
+        self.warned = False
+
+    @staticmethod
+    def hwmon(name):
+        for d in glob.glob("/sys/class/hwmon/hwmon*"):
+            try:
+                if open(d + "/name").read().strip() == name:
+                    return d
+            except OSError:
+                pass
+        return None
+
+    @staticmethod
+    def read_milli(path):
+        try:
+            return int(open(path).read()) / 1000
+        except (OSError, ValueError, TypeError):
+            return 0
+
+    def cpu_load(self):
+        v = [int(x) for x in open("/proc/stat").readline().split()[1:]]
+        idle, total = v[3] + v[4], sum(v)
+        pct = 0
+        if self.prev:
+            dt, di = total - self.prev[1], idle - self.prev[0]
+            pct = round(100 * (dt - di) / dt) if dt else 0
+        self.prev = (idle, total)
+        return max(0, min(100, pct))
+
+    def packet(self):
+        temp = self.read_milli(f"{self.cputemp}/temp1_input") if self.cputemp else 0
+        cores = [self.read_milli(p) for p in sorted(glob.glob(f"{self.cputemp}/temp*_input"))[1:]] if self.cputemp else []
+        core_avg = sum(cores) / len(cores) if cores else temp
+        khz = max((int(open(p).read()) for p in
+                   glob.glob("/sys/devices/system/cpu/cpu*/cpufreq/scaling_cur_freq")), default=0)
+        ghz10 = round(khz / 100000)
+        gpu = self.read_milli(f"{self.gpu}/temp1_input") if self.gpu else 0
+        b = lambda x: max(0, min(255, int(round(x))))
+        return wf.pkt(0xE0, 0x01, b(temp), b(self.threads), b(ghz10 // 10), b(ghz10 % 10), b(self.cores),
+                      b(core_avg), 0x00, b(self.cpu_load()), b(gpu))
+
+    def run(self):
+        self.cpu_load()
+        while True:
+            time.sleep(self.INTERVAL)
+            try:
+                send_packets([self.packet()], gap=0)
+                self.warned = False
+            except Exception as e:
+                if not self.warned:
+                    log("sending live data failed:", e)
+                    self.warned = True
+
+
+# ---------------------------------------------------------------------------
+# OpenRGB SDK server
+# ---------------------------------------------------------------------------
+def recv_exact(sock, n):
+    buf = b""
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise ConnectionError
+        buf += chunk
+    return buf
+
+
+def reply(sock, dev_idx, pid, payload):
+    sock.sendall(b"ORGB" + struct.pack("<III", dev_idx, pid, len(payload)) + payload)
+
+
+def serve_client(sock, devices):
+    try:
+        while True:
+            magic, dev_idx, pid, size = struct.unpack("<4sIII", recv_exact(sock, 16))
+            if magic != b"ORGB" or size > 8 * 1024 * 1024:
+                return
+            data = recv_exact(sock, size) if size else b""
+            if pid == REQ_PROTO:
+                reply(sock, 0, REQ_PROTO, struct.pack("<I", PROTOCOL))
+            elif pid == REQ_COUNT:
+                reply(sock, 0, REQ_COUNT, struct.pack("<I", len(devices)))
+            elif pid == REQ_DATA and dev_idx < len(devices):
+                d = devices[dev_idx]
+                with d.lock:
+                    desc = d.description()
+                reply(sock, dev_idx, REQ_DATA, struct.pack("<I", len(desc) + 4) + desc)
+            elif dev_idx < len(devices):
+                try:
+                    devices[dev_idx].handle(pid, data)
+                except struct.error as e:
+                    log(f"could not parse packet {pid}:", e)
+            # other packets (client name, hostname, ...) need no reply
+    except (ConnectionError, OSError):
+        pass
+    finally:
+        sock.close()
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Expose a GIGABYTE AORUS WATERFORCE X to OpenRGB as an SDK server.")
+    ap.add_argument("--host", default="127.0.0.1", help="address to listen on (default 127.0.0.1)")
+    ap.add_argument("--port", type=int, default=6743, help="port to listen on (default 6743)")
+    ap.add_argument("--profile", help="OpenRGB profile to take the initial LED colour from when nothing is saved yet")
+    ap.add_argument("--no-display", action="store_true", help="do not expose the LCD display")
+    ap.add_argument("--no-live-data", action="store_true", help="do not send CPU data to the LCD")
+    args = ap.parse_args()
+
+    leds = Leds(args.profile)
+    devices = [leds]
+    threading.Thread(target=leds.worker, daemon=True).start()
+    if not args.no_display:
+        disp = Display()
+        devices.append(disp)
+        threading.Thread(target=disp.worker, daemon=True).start()
+    if not args.no_live_data:
+        threading.Thread(target=LiveData().run, daemon=True).start()
+    with leds.lock:
+        if leds.dirty:
+            leds.cv.notify()
+
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind((args.host, args.port))
+    srv.listen(4)
+    log(f"listening on {args.host}:{args.port}")
+    while True:
+        c, _ = srv.accept()
+        c.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        threading.Thread(target=serve_client, args=(c, devices), daemon=True).start()
+
+
+if __name__ == "__main__":
+    main()

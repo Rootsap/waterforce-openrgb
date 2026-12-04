@@ -1,0 +1,11 @@
+[Unit]
+Description=GIGABYTE AORUS WATERFORCE X as an OpenRGB device (SDK server on 127.0.0.1:6743)
+
+[Service]
+# Add e.g. "--profile MyProfile" to take the initial LED colour from an OpenRGB profile.
+ExecStart=%h/.local/bin/waterforce-openrgb-bridge
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

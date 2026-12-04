@@ -1,0 +1,179 @@
+#!/usr/bin/env python3
+"""waterforce-rgb – set the LEDs of a GIGABYTE AORUS WATERFORCE X AIO (USB 1044:7a4d, "Castor3").
+
+Only sends the packet shapes that GIGABYTE Control Center sends itself (see docs/PROTOCOL.md):
+  99 c9 MM BB SS PP QQ   mode, brightness (0-100), speed, PP/QQ as GCC sends them per mode
+  99 cd RR GG BB         single colour
+  99 b0..b3 MM c1 c2     palette: 2 colours per packet, 8 in total
+  99 b6                  apply
+Every packet is one 6144-byte HID output report (report ID 0x99), zero padded, ~13 ms apart.
+
+No dependencies beyond Python 3 (talks to /dev/hidrawN directly).
+"""
+import argparse, glob, os, sys, time
+
+VID_PID = "00001044:00007A4D"
+REPORT_LEN = 6144
+GAP = 0.015  # GCC leaves ~13 ms between packets
+
+# mode: (code, kind, PP, QQ) – PP/QQ exactly as seen in the captures
+MODES = {
+    "static":     (0x01, "colour",   0x02, 0x01),
+    "pulse":      (0x02, "colour",   0x02, 0x01),
+    "cycle":      (0x03, "none",     0x02, 0x01),
+    "flash":      (0x04, "colour",   0x02, 0x01),
+    "dflash":     (0x05, "colour",   0x02, 0x01),
+    "gradient":   (0x06, "gradient", 0x02, 0x01),
+    "colorshift": (0x07, "palette",  0x08, 0x02),
+    "wave":       (0x08, "none",     0x02, 0x01),
+    "rainbow":    (0x0A, "none",     0x02, 0x01),
+    "tricolor":   (0x0B, "palette",  0x02, 0x01),
+    "spin":       (0x0C, "palette",  0x02, 0x01),
+    "switch":     (0x0D, "palette",  0x02, 0x01),
+    "lego":       (0x0E, "palette",  0x02, 0x01),
+    "aurora":     (0x0F, "palette",  0x02, 0x01),
+}
+# default palettes as GCC sent them
+DEFAULT_PALETTES = {
+    "colorshift": "ff0000,ff7200,ffff00,00ff00,00ffff,0000ff,ff00ff,ff8080",
+    "tricolor":   "0000ff,7d00ff,ff00ff,ff0000,ff0000,ff0000",
+    "spin":       "ff0000,ff7200,ffff00,ff0000,ff0000,ff0000",
+    "switch":     "ff0000,ff7200,ff0000,ff0000,ff0000,ff0000",
+    "lego":       "ff0000,ff7200,ffff00,ff0000,ff0000,ff0000",
+    "aurora":     "ff0000,ff7200,ffff00,ff0000,ff0000,ff0000",
+}
+
+
+def color(s):
+    s = s.strip().lstrip("#")
+    if len(s) != 6:
+        raise argparse.ArgumentTypeError(f"colour '{s}' must be 6 hex digits, e.g. ff0000")
+    try:
+        return bytes.fromhex(s)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid colour '{s}'")
+
+
+def palette(s):
+    cols = [color(c) for c in s.split(",") if c.strip()]
+    if not 1 <= len(cols) <= 8:
+        raise argparse.ArgumentTypeError("palette: 1 to 8 comma-separated colours")
+    return cols
+
+
+def ranged(lo, hi):
+    def f(s):
+        v = int(s)
+        if not lo <= v <= hi:
+            raise argparse.ArgumentTypeError(f"value must be between {lo} and {hi}")
+        return v
+    return f
+
+
+def profile_color(name):
+    """Most common colour in an OpenRGB profile (colours are stored as 0x00BBGGRR)."""
+    import json
+    from collections import Counter
+    path = name if name.endswith(".json") else os.path.expanduser(
+        f"~/.config/OpenRGB/profiles/{name}.json")
+    with open(path) as f:
+        d = json.load(f)
+    counts = Counter(v for c in d.get("controllers", []) for v in c.get("colors", []))
+    if not counts:
+        raise ValueError(f"no colours found in {path}")
+    v = counts.most_common(1)[0][0]
+    return bytes([v & 0xFF, (v >> 8) & 0xFF, (v >> 16) & 0xFF])
+
+
+def pkt(*body):
+    data = bytes([0x99]) + bytes(body)
+    return data + bytes(REPORT_LEN - len(data))
+
+
+def build(args):
+    if args.mode == "off":
+        # like GCC: static with brightness 0
+        return [pkt(0xC9, 0x01, 0x00, 0x0A, 0x02, 0x01), pkt(0xCD, *args.color), pkt(0xB6)]
+    code, kind, pp, qq = MODES[args.mode]
+    c9 = lambda p: pkt(0xC9, code, args.brightness, args.speed, p, qq)
+    out = [c9(pp)]
+    if kind == "colour":
+        out.append(pkt(0xCD, *args.color))
+    elif kind == "gradient":
+        out += [pkt(0xCD, *args.color), c9(0x0A)]
+    elif kind == "palette":
+        cols = args.colors or palette(DEFAULT_PALETTES[args.mode])
+        cols = cols + [cols[-1]] * (8 - len(cols))
+        for i in range(4):
+            out.append(pkt(0xB0 + i, code, *cols[2 * i], *cols[2 * i + 1]))
+    out.append(pkt(0xB6))
+    return out
+
+
+def find_hidraw():
+    for dev in sorted(glob.glob("/sys/class/hidraw/hidraw*")):
+        try:
+            with open(os.path.join(dev, "device", "uevent")) as f:
+                if f"HID_ID=0003:{VID_PID}" in f.read().upper():
+                    return "/dev/" + os.path.basename(dev)
+        except OSError:
+            pass
+    return None
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        description="Set the LEDs of a GIGABYTE AORUS WATERFORCE X (without GIGABYTE Control Center).",
+        epilog="Examples:  waterforce-rgb static ff0000   |   waterforce-rgb pulse 00ff00 --speed 2"
+               "   |   waterforce-rgb rainbow   |   waterforce-rgb off")
+    ap.add_argument("mode", choices=list(MODES) + ["off"], help="effect")
+    ap.add_argument("color", nargs="?", type=color, default=bytes.fromhex("ffffff"),
+                    help="hex colour for static/pulse/flash/dflash/gradient (default ffffff)")
+    ap.add_argument("-b", "--brightness", type=ranged(10, 100), default=100,
+                    help="brightness 10-100 like GCC (default 100)")
+    ap.add_argument("-s", "--speed", type=ranged(2, 10), default=10,
+                    help="speed 2 (slowest) to 10 (GCC default) (default 10)")
+    ap.add_argument("-c", "--colors", type=palette,
+                    help="palette for colorshift/tricolor/spin/switch/lego/aurora: up to 8 colours, e.g. ff0000,00ff00")
+    ap.add_argument("-p", "--profile",
+                    help="take the colour from this OpenRGB profile (name or path)")
+    ap.add_argument("-n", "--dry-run", action="store_true", help="only print the packets that would be sent")
+    ap.add_argument("-d", "--device", help="hidraw device (default: detect automatically)")
+    args = ap.parse_args()
+    if args.profile:
+        try:
+            args.color = profile_color(args.profile)
+        except (OSError, ValueError) as e:
+            print(f"Profile not usable: {e}", file=sys.stderr)
+            return 1
+
+    packets = build(args)
+    if args.dry_run:
+        for p in packets:
+            print(p.rstrip(b"\x00").hex(" "))
+        return 0
+
+    dev = args.device or find_hidraw()
+    if not dev:
+        print("WATERFORCE X (1044:7a4d) not found.", file=sys.stderr)
+        return 1
+    try:
+        fd = os.open(dev, os.O_WRONLY)
+    except PermissionError:
+        print(f"No write access to {dev}. Install udev/60-waterforce-rgb.rules (see README) "
+              "or run as root.", file=sys.stderr)
+        return 1
+    try:
+        for p in packets:
+            n = os.write(fd, p)
+            if n != len(p):
+                print(f"Short write ({n}/{len(p)} bytes) – stopped.", file=sys.stderr)
+                return 1
+            time.sleep(GAP)
+    finally:
+        os.close(fd)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

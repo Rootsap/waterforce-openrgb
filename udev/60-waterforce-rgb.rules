@@ -1,0 +1,4 @@
+# GIGABYTE AORUS WATERFORCE X (ITE "Castor3", USB 1044:7a4d)
+# Lets the logged-in user access the cooler's hidraw device (needed by waterforce-rgb
+# and waterforce-openrgb-bridge) without root.
+SUBSYSTEMS=="usb|hidraw", ATTRS{idVendor}=="1044", ATTRS{idProduct}=="7a4d", TAG+="uaccess"
